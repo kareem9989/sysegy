@@ -78,6 +78,70 @@ function genId() {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 }
 
+// ── Invoice helpers ──────────────────────────────────────────
+async function invoiceNumberTaken(num, exceptId) {
+  const rows = await sb.get('invoices', `?invoice_number=eq.${encodeURIComponent(num)}&select=id`);
+  return rows.some(r => r.id !== exceptId);
+}
+
+/** أول رقم فاضي بداية من العداد المحفوظ في الإعدادات */
+async function nextInvoiceNumber(from) {
+  const read = async key => ((await sb.get('settings', `?key=eq.${key}`))[0] || {}).value;
+  let n = from || parseInt(await read('NextInvoiceNumber')) || 1001;
+  const prefix = (await read('InvoicePrefix')) || 'INV';
+  while (await invoiceNumberTaken(`${prefix}-${String(n).padStart(4, '0')}`)) n++;
+  return { n, num: `${prefix}-${String(n).padStart(4, '0')}` };
+}
+
+/** يحفظ بنود الفاتورة من غير ما يمسح القديم: الموجود بيتحدّث والجديد بيتضاف.
+    البند الوحيد اللي بيتشال هو اللي المستخدم شاله بنفسه من الشاشة، وبعد نجاح حفظ الباقي. */
+async function writeInvoiceItems(invoiceId, items, loadedIds = []) {
+  const existing = new Set((await sb.get('invoice_items', `?invoice_id=eq.${invoiceId}&select=id`)).map(r => r.id));
+  for (const it of items) {
+    const row = {
+      product_id:       it.ProductID    || null,
+      product_name:     it.ProductName  || '',
+      quantity:         it.Quantity     || 0,
+      unit_price:       it.UnitPrice    || 0,
+      carton_qty:       it.CartonQty    || 0,
+      line_total:       it.LineTotal    || 0,
+      flavors:          Array.isArray(it.Flavors) ? JSON.stringify(it.Flavors) : (it.Flavors || '[]'),
+      pack_size:        it.PackSize     || '',
+      units_per_carton: it.UnitsPerCarton || '',
+    };
+    if (existing.has(it.ID)) await sb.patch('invoice_items', it.ID, row);
+    else await sb.post('invoice_items', { id: it.ID || genId(), invoice_id: invoiceId, ...row });
+  }
+  const kept = new Set(items.map(it => it.ID));
+  for (const id of loadedIds) {
+    if (!kept.has(id) && existing.has(id)) await sb.delete('invoice_items', id);
+  }
+}
+
+/** نفس الفكرة للعمولات: تحديث أو إضافة الأول، وبعدها يتشال اللي مابقاش ليه مندوب */
+async function writeCommissions(invoiceId, invNum, d) {
+  const existing = await sb.get('commissions', `?invoice_id=eq.${invoiceId}`);
+  const kept = new Set();
+  for (const [type, repId, repName, rate, amount] of [
+    ['Sales',  d.SalesRepID,  d.SalesRepName,  d.SalesCommissionRate,  d.SalesCommission],
+    ['Social', d.SocialRepID, d.SocialRepName, d.SocialCommissionRate, d.SocialCommission],
+  ]) {
+    if (!repId || !(amount > 0)) continue;
+    const row = {
+      invoice_number:    invNum,
+      invoice_date:      d.InvoiceDate,
+      rep_id:            repId,
+      rep_name:          repName,
+      commission_rate:   rate,
+      commission_amount: amount,
+    };
+    const old = existing.find(c => c.type === type);
+    if (old) { kept.add(old.id); await sb.patch('commissions', old.id, row); }
+    else await sb.post('commissions', { id: genId(), invoice_id: invoiceId, type, ...row });
+  }
+  for (const c of existing) if (!kept.has(c.id)) await sb.delete('commissions', c.id);
+}
+
 // ── Date range helper ─────────────────────────────────────────
 function dateRange(period, from, to) {
   const now = new Date();
@@ -88,14 +152,14 @@ function dateRange(period, from, to) {
   } else if (period === 'week') {
     const d = new Date(now);
     d.setDate(d.getDate() - 7);
-    start = d.toISOString().slice(0, 10);
-    end   = now.toISOString().slice(0, 10);
-  } else if (period === 'day') {
-    start = end = now.toISOString().slice(0, 10);
+    start = localDate(d);
+    end   = localDate(now);
+  } else if (period === 'today' || period === 'day') {
+    start = end = localDate(now);
   } else {
     // month (default)
-    start = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().slice(0, 10);
-    end   = new Date(now.getFullYear(), now.getMonth() + 1, 0).toISOString().slice(0, 10);
+    start = localDate(new Date(now.getFullYear(), now.getMonth(), 1));
+    end   = localDate(new Date(now.getFullYear(), now.getMonth() + 1, 0));
   }
   return { start, end };
 }
@@ -322,11 +386,15 @@ const actions = {
 
   async saveInvoice({ data: d }) {
     const id = genId();
-    // احسب رقم الفاتورة
-    const settRow = await sb.get('settings', `?key=eq.NextInvoiceNumber`);
-    const nextNum = parseInt((settRow[0] || {}).value || '1001');
-    const prefix  = ((await sb.get('settings', `?key=eq.InvoicePrefix`))[0] || {}).value || 'INV';
-    const invNum  = `${prefix}-${String(nextNum).padStart(4, '0')}`;
+    // الرقم المكتوب ليه الأولوية، ولو فاضي بناخد أول رقم متاح
+    const typed = (d.InvoiceNumber || '').trim();
+    let auto = null;
+    if (typed) {
+      if (await invoiceNumberTaken(typed)) throw new Error(`رقم الفاتورة ${typed} مستخدم قبل كده`);
+    } else {
+      auto = await nextInvoiceNumber();
+    }
+    let invNum = typed || auto.num;
 
     await sb.post('invoices', {
       id,
@@ -362,61 +430,37 @@ const actions = {
       production_order_date:    d.ProductionOrderDate     || null,
     });
 
-    // حفظ البنود
-    if (d.Items && d.Items.length) {
-      for (const it of d.Items) {
-        await sb.post('invoice_items', {
-          id:               genId(),
-          invoice_id:       id,
-          product_id:       it.ProductID    || null,
-          product_name:     it.ProductName  || '',
-          quantity:         it.Quantity     || 0,
-          unit_price:       it.UnitPrice    || 0,
-          carton_qty:       it.CartonQty    || 0,
-          line_total:       it.LineTotal    || 0,
-          flavors:          Array.isArray(it.Flavors) ? JSON.stringify(it.Flavors) : (it.Flavors || '[]'),
-          pack_size:        it.PackSize     || '',
-          units_per_carton: it.UnitsPerCarton || '',
-        });
+    try {
+      // لو حد تاني حفظ في نفس اللحظة بنفس الرقم، الأحدث فينا بياخد الرقم اللي بعده
+      if (auto) {
+        const same = await sb.get('invoices',
+          `?invoice_number=eq.${encodeURIComponent(invNum)}&select=id&order=created_at.asc,id.asc`);
+        if (same.length > 1 && same[0].id !== id) {
+          auto = await nextInvoiceNumber(auto.n + 1);
+          invNum = auto.num;
+          await sb.patch('invoices', id, { invoice_number: invNum });
+        }
       }
+      await writeInvoiceItems(id, d.Items || []);
+      await writeCommissions(id, invNum, d);
+      if (auto) await sb.patchByKey('NextInvoiceNumber', String(auto.n + 1));
+    } catch (err) {
+      err.createdId = id;
+      throw err;
     }
-
-    // حفظ العمولات
-    if (d.SalesRepID && d.SalesCommission > 0) {
-      await sb.post('commissions', {
-        id:                genId(),
-        invoice_id:        id,
-        invoice_number:    invNum,
-        invoice_date:      d.InvoiceDate,
-        type:              'Sales',
-        rep_id:            d.SalesRepID,
-        rep_name:          d.SalesRepName,
-        commission_rate:   d.SalesCommissionRate,
-        commission_amount: d.SalesCommission,
-      });
-    }
-    if (d.SocialRepID && d.SocialCommission > 0) {
-      await sb.post('commissions', {
-        id:                genId(),
-        invoice_id:        id,
-        invoice_number:    invNum,
-        invoice_date:      d.InvoiceDate,
-        type:              'Social',
-        rep_id:            d.SocialRepID,
-        rep_name:          d.SocialRepName,
-        commission_rate:   d.SocialCommissionRate,
-        commission_amount: d.SocialCommission,
-      });
-    }
-
-    // تحديث رقم الفاتورة القادم
-    await sb.patchByKey('NextInvoiceNumber', String(nextNum + 1));
 
     return { success: true };
   },
 
   async updateInvoice({ id, data: d }) {
+    const current = (await sb.get('invoices', `?id=eq.${id}&select=id,invoice_number`))[0];
+    if (!current) throw new Error('الفاتورة مش موجودة');
+    const invNum = (d.InvoiceNumber || '').trim() || current.invoice_number;
+    if (invNum !== current.invoice_number && await invoiceNumberTaken(invNum, id))
+      throw new Error(`رقم الفاتورة ${invNum} مستخدم قبل كده`);
+
     await sb.patch('invoices', id, {
+      invoice_number:         invNum,
       invoice_date:           d.InvoiceDate,
       customer_id:            d.CustomerID            || null,
       customer_name:          d.CustomerName          || '',
@@ -448,55 +492,8 @@ const actions = {
       updated_at:             new Date().toISOString(),
     });
 
-    // حذف البنود القديمة وإعادة الحفظ
-    await sb.deleteWhere('invoice_items', 'invoice_id', id);
-    if (d.Items && d.Items.length) {
-      for (const it of d.Items) {
-        await sb.post('invoice_items', {
-          id:               genId(),
-          invoice_id:       id,
-          product_id:       it.ProductID    || null,
-          product_name:     it.ProductName  || '',
-          quantity:         it.Quantity     || 0,
-          unit_price:       it.UnitPrice    || 0,
-          carton_qty:       it.CartonQty    || 0,
-          line_total:       it.LineTotal    || 0,
-          flavors:          Array.isArray(it.Flavors) ? JSON.stringify(it.Flavors) : (it.Flavors || '[]'),
-          pack_size:        it.PackSize     || '',
-          units_per_carton: it.UnitsPerCarton || '',
-        });
-      }
-    }
-
-    // تحديث العمولات
-    await sb.deleteWhere('commissions', 'invoice_id', id);
-    const invRow = (await sb.get('invoices', `?id=eq.${id}`))[0] || {};
-    if (d.SalesRepID && d.SalesCommission > 0) {
-      await sb.post('commissions', {
-        id:                genId(),
-        invoice_id:        id,
-        invoice_number:    invRow.invoice_number || '',
-        invoice_date:      d.InvoiceDate,
-        type:              'Sales',
-        rep_id:            d.SalesRepID,
-        rep_name:          d.SalesRepName,
-        commission_rate:   d.SalesCommissionRate,
-        commission_amount: d.SalesCommission,
-      });
-    }
-    if (d.SocialRepID && d.SocialCommission > 0) {
-      await sb.post('commissions', {
-        id:                genId(),
-        invoice_id:        id,
-        invoice_number:    invRow.invoice_number || '',
-        invoice_date:      d.InvoiceDate,
-        type:              'Social',
-        rep_id:            d.SocialRepID,
-        rep_name:          d.SocialRepName,
-        commission_rate:   d.SocialCommissionRate,
-        commission_amount: d.SocialCommission,
-      });
-    }
+    await writeInvoiceItems(id, d.Items || [], d.LoadedItemIds || []);
+    await writeCommissions(id, invNum, d);
 
     return { success: true };
   },
@@ -580,11 +577,7 @@ const actions = {
     for (const [key, value] of Object.entries(map)) {
       const existing = await sb.get('settings', `?key=eq.${key}`);
       if (existing.length) {
-        await fetch(`${SUPABASE_URL}/rest/v1/settings?key=eq.${key}`, {
-          method: 'PATCH',
-          headers: sb.headers,
-          body: JSON.stringify({ value }),
-        });
+        await sb.patchByKey(key, value);
       } else {
         await sb.post('settings', { key, value });
       }
@@ -904,44 +897,43 @@ window.apiPost = async function apiPost(action, payload = {}) {
   return handler(payload);
 };
 
+// COMPANY و CURRENCY متعرفين بـ let في app.js، فلازم نكتب فيهم مباشرة (مش window.COMPANY)
+function applySettings(d) {
+  const old = COMPANY || {};
+  const next = {};
+  for (const k of ['CompanyName', 'CompanyNameAr', 'CompanyEmail', 'CompanyPhone', 'CompanyWebsite', 'CompanyAddress', 'PortLoading'])
+    next[k] = d[k] || old[k] || '';
+  COMPANY  = next;
+  CURRENCY = d.Currency || CURRENCY || 'USD';
+}
+
 // ── checkApiUrl — دايماً جاهز (مفيش URL مطلوب) ──────────────
 window.checkApiUrl = function checkApiUrl() {
   const banner = document.getElementById('apiBanner');
   if (banner) banner.style.display = 'none';
-  // تحميل إعدادات الشركة من Supabase
+  const before = CURRENCY;
   actions.getSettings().then(res => {
-    if (res.data) {
-      const d = res.data;
-      window.COMPANY = {
-        CompanyName:    d.CompanyName    || '',
-        CompanyNameAr:  d.CompanyNameAr  || '',
-        CompanyEmail:   d.CompanyEmail   || '',
-        CompanyPhone:   d.CompanyPhone   || '',
-        CompanyWebsite: d.CompanyWebsite || '',
-        CompanyAddress: d.CompanyAddress || '',
-        PortLoading:    d.PortLoading    || '',
-      };
-      window.CURRENCY = d.Currency || 'USD';
-    }
+    applySettings(res.data || {});
+    if (CURRENCY !== before && state.currentTab === 'dashboard') loadDashboard();
   }).catch(() => {}).finally(() => preloadAllData());
 };
 
-// ── openSettings — بيخفي حقل الـ API URL ────────────────────
-window.openSettings = function openSettings() {
-  const apiUrlEl = document.getElementById('apiUrl');
-  if (apiUrlEl) {
-    const wrap = apiUrlEl.closest('.form-group');
-    if (wrap) wrap.style.display = 'none';
+// ── openSettings — بيقرا المحفوظ الأول عشان الحفظ مايمسحش قيمة موجودة ──
+window.openSettings = async function openSettings() {
+  try {
+    applySettings((await actions.getSettings()).data || {});
+  } catch (err) {
+    showToast('تعذر تحميل الإعدادات، جرب تاني', 'error');
+    return;
   }
-  document.getElementById('settCompanyName').value   = (window.COMPANY || {}).CompanyName    || '';
-  document.getElementById('settCompanyNameAr').value = (window.COMPANY || {}).CompanyNameAr  || '';
-  document.getElementById('settEmail').value         = (window.COMPANY || {}).CompanyEmail   || '';
-  document.getElementById('settPhone').value         = (window.COMPANY || {}).CompanyPhone   || '';
-  const webEl = document.getElementById('settWebsite');
-  if (webEl) webEl.value                             = (window.COMPANY || {}).CompanyWebsite || '';
-  document.getElementById('settAddress').value       = (window.COMPANY || {}).CompanyAddress || '';
-  document.getElementById('settPortLoading').value   = (window.COMPANY || {}).PortLoading    || '';
-  document.getElementById('settCurrency').value      = window.CURRENCY || 'USD';
+  const wrap = document.getElementById('apiUrl')?.closest('.form-group');
+  if (wrap) wrap.style.display = 'none';
+  const fields = {
+    settCompanyName: 'CompanyName', settCompanyNameAr: 'CompanyNameAr', settEmail: 'CompanyEmail',
+    settPhone: 'CompanyPhone', settWebsite: 'CompanyWebsite', settAddress: 'CompanyAddress', settPortLoading: 'PortLoading',
+  };
+  for (const [el, key] of Object.entries(fields)) document.getElementById(el).value = COMPANY[key] || '';
+  document.getElementById('settCurrency').value = CURRENCY || 'USD';
   openModal('settingsModal');
 };
 
@@ -958,17 +950,19 @@ window.saveSettings = async function saveSettings(e) {
     PortLoading:    document.getElementById('settPortLoading').value.trim(),
   };
   const newCurr = document.getElementById('settCurrency').value;
-  localStorage.setItem('egygulf_company',  JSON.stringify(newComp));
-  localStorage.setItem('egygulf_currency', newCurr);
-  window.COMPANY  = newComp;
-  window.CURRENCY = newCurr;
-  invalidateCache('products','customers','salesTeam','socialTeam','invoices','flavors','commissions','todos');
   try {
     await actions.saveSettings({ data: { ...newComp, Currency: newCurr } });
-  } catch (_) {}
+  } catch (err) {
+    showToast('خطأ في حفظ الإعدادات: ' + err.message, 'error');
+    return;
+  }
+  localStorage.setItem('egygulf_company',  JSON.stringify(newComp));
+  localStorage.setItem('egygulf_currency', newCurr);
+  COMPANY  = newComp;
+  CURRENCY = newCurr;
   closeModal('settingsModal');
   showToast('تم حفظ الإعدادات بنجاح');
-  preloadAllData();
+  navigateTo(state.currentTab);
 };
 
 // ── تأكيد إن الـ adapter شغّال ───────────────────────────────
