@@ -2959,6 +2959,8 @@ async function printProductionOrder(id) {
         }
         ).join('');
 
+        const totalCartons = items.reduce((s,i)=>s + (parseFloat(i.CartonQty) || parseFloat(i.Quantity) || 0), 0);
+
         const win = window.open('', '_blank');
         win.document.write(`<!DOCTYPE html><html dir="ltr"><head>
       <meta charset="UTF-8">
@@ -2976,6 +2978,9 @@ async function printProductionOrder(id) {
         th{background:#1c2340;color:#fff;padding:9px 10px;font-size:10pt;text-align:center}
         td{padding:8px 10px;border:1px solid #ddd;vertical-align:middle;font-size:10pt}
         tr:nth-child(even) td{background:#f9f9f9}
+        table tr.po-total td{background:#fff8f5;border-top:2px solid #1c2340;font-weight:900;font-size:12pt;color:#1c2340}
+        table tr.po-total td.po-total-qty{text-align:center;font-size:15pt;color:#c0392b}
+        tr{break-inside:avoid}
         .po-footer{margin-top:40px;display:grid;grid-template-columns:1fr 1fr 1fr;gap:24px}
         .sign-box{border-top:2px solid #333;padding-top:8px;text-align:center;font-size:9pt;color:#555;padding-bottom:30px}
         .po-order-box{border:2px solid #1c2340;border-radius:6px;margin-bottom:18px;overflow:hidden}
@@ -3032,7 +3037,13 @@ async function printProductionOrder(id) {
           <th>#</th><th>Product / المنتج</th><th>Flavors / النكهات</th><th>Cartons / كرتون</th>
           <th>Pack Size</th><th>Units/Carton</th><th>✓</th>
         </tr></thead>
-        <tbody>${rows}</tbody>
+        <tbody>${rows}
+          <tr class="po-total">
+            <td colspan="3">Total Cartons / إجمالي الكراتين</td>
+            <td class="po-total-qty">${totalCartons.toLocaleString('en-US')}</td>
+            <td colspan="3"></td>
+          </tr>
+        </tbody>
       </table>
       <div style="margin-top:20px;display:grid;grid-template-columns:1fr 1fr;gap:14px">
         <div style="border:1.5px solid #1c2340;border-radius:6px;overflow:hidden">
